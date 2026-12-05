@@ -33,7 +33,7 @@ ol{padding-left:1.35rem;line-height:1.65}
 <li>Connect GHOST to this computer with USB.</li>
 <li>Click <strong>CONNECT GHOST</strong> and select the ESP32-S3 serial device.</li>
 <li>Click <strong>FLASH GHOST</strong>.</li>
-<li>Wait for <strong>FLASH COMPLETE — GHOST REBOOTED</strong>. The flasher attempts the reset and confirms the running version automatically.</li>
+<li>Wait for <strong>FLASH COMPLETE</strong>.</li>
 </ol>
 <div class="row">
 <button id="connect" class="primary">CONNECT GHOST</button>
@@ -47,7 +47,7 @@ ol{padding-left:1.35rem;line-height:1.65}
 
 <section class="card">
 <h2>Serial Console</h2>
-<p class="muted">Fixed at 115200 baud. After a verified flash, GHOST restarts and the console attempts to reconnect automatically. If browser permission expires, click OPEN CONSOLE.</p>
+<p class="muted">Fixed at 115200 baud. After Reset, the console attempts to reconnect automatically. If browser permission expires, click OPEN CONSOLE.</p>
 <div class="row">
 <button id="openConsole">OPEN CONSOLE — 115200</button>
 <button id="closeConsole" disabled>CLOSE CONSOLE</button>
@@ -62,41 +62,21 @@ ol{padding-left:1.35rem;line-height:1.65}
 import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.6.1/bundle.js";
 const $=id=>document.getElementById(id);
 const log=$('log'),status=$('status'),progress=$('progress'),connectBtn=$('connect'),flashBtn=$('flash'),disconnectBtn=$('disconnect');
-let port=null,transport=null,loader=null,flasherBusy=false;
+let port=null,transport=null,loader=null;
 function line(s=''){log.textContent+=(log.textContent?'\n':'')+s;log.scrollTop=log.scrollHeight}
 function state(s,c='muted'){status.textContent=s;status.className=c}
 const terminalBridge={clean(){log.textContent=''},writeLine(d){line(d)},write(d){log.textContent+=d;log.scrollTop=log.scrollHeight}};
 const RELEASE_VERSION=document.querySelector('.version').textContent.trim().replace(/^GHOST\s+/,'');
-async function loadBinary(path){const url=path+'?release='+encodeURIComponent(RELEASE_VERSION);const r=await fetch(url,{cache:'reload'});if(!r.ok)throw new Error('Missing '+path+' ('+r.status+')');const data=new Uint8Array(await r.arrayBuffer());if(!data.length)throw new Error('Empty firmware image: '+path);return data}
-async function closeFlasher(){try{if(transport)await transport.disconnect()}catch{}loader=null;transport=null;port=null;flasherBusy=false;connectBtn.disabled=false;flashBtn.disabled=true;disconnectBtn.disabled=true;consoleButtons()}
-connectBtn.onclick=async()=>{
- if(flasherBusy)return;
- if(consoleSelecting){state('Finish selecting the console port first.');return}
- // Reuse the exact port already selected for the console. If no console is
- // active, request the port from this click, before awaiting anything.
- const selectedConsolePort=consolePort||(consoleConnecting?preferredPort:null);
- flasherBusy=true;connectBtn.disabled=true;consoleButtons();try{
+async function loadBinary(path){const url=path+'?release='+encodeURIComponent(RELEASE_VERSION);const r=await fetch(url,{cache:'reload'});if(!r.ok)throw new Error('Missing '+path+' ('+r.status+')');return new Uint8Array(await r.arrayBuffer())}
+async function closeFlasher(){try{if(transport)await transport.disconnect()}catch{}loader=null;transport=null;port=null;connectBtn.disabled=false;flashBtn.disabled=true;disconnectBtn.disabled=true}
+connectBtn.onclick=async()=>{try{
  if(!('serial'in navigator))throw new Error('Web Serial unavailable. Use Chrome or Edge.');
  log.textContent='';state('Choose the GHOST ESP32-S3 serial device…');
- const selectedPort=selectedConsolePort||await navigator.serial.requestPort();
- state('Releasing serial console before flashing…');
- await stopConsoleSession();
- port=selectedPort;
- let chip;
- for(let attempt=0;attempt<2;++attempt){
-   transport=new Transport(port,true);
-   loader=new ESPLoader({transport,baudrate:attempt?115200:921600,terminal:terminalBridge,debugLogging:false});
-   try{chip=await loader.main();break}
-   catch(e){
-     if(attempt||!/failed to open serial port/i.test(e.message))throw e;
-     line('Serial port did not open — releasing and retrying once at 115200.');
-     try{await transport.disconnect()}catch{}
-     await new Promise(resolve=>setTimeout(resolve,500));
-   }
- }
- if(!String(chip).toUpperCase().includes('ESP32-S3'))throw new Error('Wrong chip detected: '+chip);
+ port=await navigator.serial.requestPort();transport=new Transport(port,true);
+ loader=new ESPLoader({transport,baudrate:921600,terminal:terminalBridge,debugLogging:false});
+ const chip=await loader.main();if(!String(chip).toUpperCase().includes('ESP32-S3'))throw new Error('Wrong chip detected: '+chip);
  state('Connected: '+chip,'ok');connectBtn.disabled=true;flashBtn.disabled=false;disconnectBtn.disabled=false;
-}catch(e){line('[ERROR] '+e.message);state('Connection failed — no firmware written.','err');await closeFlasher()}};
+}catch(e){line('[ERROR] '+e.message);state('Connection failed.','err');await closeFlasher()}};
 flashBtn.onclick=async()=>{if(!loader)return;flashBtn.disabled=true;disconnectBtn.disabled=true;progress.style.width='0%';try{
  state('Loading GHOST firmware…');
  const defs=[
@@ -110,94 +90,52 @@ flashBtn.onclick=async()=>{if(!loader)return;flashBtn.disabled=true;disconnectBt
  await loader.writeFlash({fileArray,flashMode:'keep',flashFreq:'keep',flashSize:'keep',eraseAll:false,compress:true,
  reportProgress:(i,w,t)=>{progress.style.width=(((i+w/t)/fileArray.length)*100).toFixed(1)+'%'},
  calculateMD5Hash:(image)=>{const b=image.buffer.slice(image.byteOffset,image.byteOffset+image.byteLength);return window.SparkMD5.ArrayBuffer.hash(b)}});
- progress.style.width='100%';line('FLASH VERIFIED — all four image hashes matched.');
-}catch(e){line('[FLASH ERROR] '+e.message);state('Flash failed.','err');disconnectBtn.disabled=false;flashBtn.disabled=false;return}
- // Reset is a separate outcome; a USB disconnect cannot undo verified flash writes.
- await resetVerifiedFlash();
-};
-async function resetVerifiedFlash(){
- const flashedPort=port,flashedPortInfo=consoleInfo(port);
- state('FLASH VERIFIED — restarting GHOST…');
- // esptool-js 0.6.1 hard_reset only releases RTS. Use the complete
- // normal-boot pulse (DTR deasserted, RTS asserted then released).
+ progress.style.width='100%';line('FLASH COMPLETE — all images verified; resetting GHOST.');
+ state('FLASH COMPLETE — restarting GHOST…','ok');
+ // esptool-js 0.6.1 hard_reset lacks the RTS assertion; explicitly pulse
+ // normal-boot reset, leaving the console and connection workflow unchanged.
  try{
    await loader.after('custom_reset',false,'D0|R1|W200|R0|W200');
-   line('Automatic reset pulse sent. Waiting for GHOST boot confirmation.');
- }catch(e){line('Reset control returned: '+e.message+' — checking for USB re-enumeration.');}
+   line('Automatic reset pulse sent.');state('FLASH COMPLETE — RESET SENT','ok');
+ }catch(e){
+   line('Firmware verified; reset not confirmed: '+e.message);
+   state('FLASH COMPLETE — RESET NOT CONFIRMED','muted');
+ }
  await closeFlasher();
- beginBootCheck(flashedPort,flashedPortInfo);
-}
+}catch(e){line('[FLASH ERROR] '+e.message);state('Flash failed.','err');disconnectBtn.disabled=false;flashBtn.disabled=false}};
 disconnectBtn.onclick=async()=>{await closeFlasher();state('Disconnected.');line('Disconnected.')};
 
 let consolePort=null,reader=null,consoleWanted=false,consoleConnecting=false,consoleClosing=false;
-let consoleSession=null,consoleSelecting=false,consoleEpoch=0;
-let lastPortInfo=null,reconnectTimer=null,preferredPort=null;
-let bootCheck=null,bootTimer=null,bootBuffer='';
+let lastPortInfo=null,reconnectTimer=null;
 const terminal=$('terminal'),openConsole=$('openConsole'),closeConsole=$('closeConsole');
 const consoleStatus=document.createElement('div');
 consoleStatus.className='muted';consoleStatus.id='consoleStatus';consoleStatus.textContent='Console disconnected.';
 terminal.before(consoleStatus);
 function consoleLine(message){terminal.textContent+='\n[console] '+message+'\n';terminal.scrollTop=terminal.scrollHeight}
-function consoleButtons(){openConsole.disabled=flasherBusy||consoleSelecting||consoleConnecting||!!consolePort;closeConsole.disabled=(!consoleWanted&&!consoleConnecting)||flasherBusy}
+function consoleButtons(){openConsole.disabled=consoleConnecting||!!consolePort;closeConsole.disabled=!consoleWanted}
 function consoleInfo(port){try{return port.getInfo()}catch{return {}}}
-function matchingPort(info){return info&&lastPortInfo&&Number.isInteger(info.usbVendorId)&&Number.isInteger(info.usbProductId)&&info.usbVendorId===lastPortInfo.usbVendorId&&info.usbProductId===lastPortInfo.usbProductId}
+function matchingPort(info){return info&&lastPortInfo&&info.usbVendorId===lastPortInfo.usbVendorId&&info.usbProductId===lastPortInfo.usbProductId}
 function stopReconnect(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}}
 async function findAuthorizedPort(){
   const ports=await navigator.serial.getPorts();
-  if(preferredPort&&ports.includes(preferredPort))return preferredPort;
-  const matches=ports.filter(p=>matchingPort(consoleInfo(p)));
-  return matches.length===1?matches[0]:null;
+  return ports.find(p=>matchingPort(consoleInfo(p)))||null;
 }
-function clearBootCheck(){if(bootTimer)clearTimeout(bootTimer);bootTimer=null;bootCheck=null;bootBuffer=''}
-function beginBootCheck(flashedPort,flashedPortInfo){
-  clearBootCheck();bootCheck=RELEASE_VERSION;
-  preferredPort=flashedPort;lastPortInfo=flashedPortInfo;
-  ++consoleEpoch;consoleWanted=true;consoleClosing=false;consoleButtons();
-  consoleStatus.textContent='RECONNECTING — confirming GHOST boot…';
-  state('FLASH VERIFIED — waiting for boot confirmation…');
-  bootTimer=setTimeout(()=>{
-    bootTimer=null;
-    if(!bootCheck)return;
-    line('FLASH VERIFIED — automatic reboot not confirmed. Open Console if USB permission is needed. If GHOST is not running, press its RESET button once.');
-    state('FLASH VERIFIED — reboot not yet confirmed.','muted');
-  },20000);
-  queueReconnect();
-}
-function observeBoot(text){
-  if(!bootCheck)return;
-  bootBuffer=(bootBuffer+text).slice(-4096);
-  // Confirm actual app output, not a bootloader message or progress text.
-  const found=bootBuffer.match(/(?:VERSION: GHOST |GHOST HEARTBEAT \| GHOST )(v\d+\.\d+\.\d+)(?=[\s|\r\n])/g)||[];
-  for(const record of found){
-    const version=record.match(/v\d+\.\d+\.\d+/)[0];
-    if(version!==bootCheck)continue;
-    line('BOOT CONFIRMED — '+version+' running.');
-    state('FLASH COMPLETE — GHOST REBOOTED','ok');clearBootCheck();return;
-  }
-}
-function startConsole(port,epoch=consoleEpoch){
-  if(flasherBusy||!consoleWanted||consoleConnecting||consolePort||consoleSession||epoch!==consoleEpoch)return Promise.resolve();
-  const task=runConsole(port,epoch);
-  consoleSession=task;
-  task.finally(()=>{if(consoleSession===task)consoleSession=null});
-  return task;
-}
-async function runConsole(port,epoch){
+async function startConsole(port){
+  if(!consoleWanted||consoleConnecting||consolePort)return;
   consoleConnecting=true;consoleStatus.textContent='Connecting console…';consoleButtons();
-  let streamReader=null,opened=false;
+  let streamReader=null;
   try{
-    await port.open({baudRate:115200});opened=true;
-    if(!consoleWanted||epoch!==consoleEpoch||flasherBusy)return;
-    consolePort=port;preferredPort=port;lastPortInfo=consoleInfo(port);
+    await port.open({baudRate:115200});
+    if(!consoleWanted){await port.close();return}
+    consolePort=port;lastPortInfo=consoleInfo(port);
     consoleStatus.textContent='Console connected — 115200 baud';consoleLine('CONNECTED — 115200');
     const decoder=new TextDecoder();
     streamReader=port.readable.getReader();reader=streamReader;
     consoleButtons();
-    while(consoleWanted&&epoch===consoleEpoch&&!flasherBusy){
+    while(consoleWanted){
       const {value,done}=await streamReader.read();
       if(done)break;
-      const text=decoder.decode(value,{stream:true});
-      terminal.textContent+=text;observeBoot(text);
+      terminal.textContent+=decoder.decode(value,{stream:true});
       terminal.scrollTop=terminal.scrollHeight;
     }
   }catch(e){
@@ -206,54 +144,46 @@ async function runConsole(port,epoch){
     if(streamReader){try{streamReader.releaseLock()}catch{}}
     reader=null;
     if(consolePort===port)consolePort=null;
-    if(opened){try{await port.close()}catch(e){consoleLine('Port close returned: '+e.message)}}
+    try{await port.close()}catch{}
     consoleConnecting=false;consoleButtons();
-    if(consoleWanted&&!consoleClosing&&!flasherBusy&&epoch===consoleEpoch){
+    if(consoleWanted&&!consoleClosing){
       consoleStatus.textContent='RECONNECTING — waiting for GHOST USB…';
       queueReconnect();
     }else{consoleStatus.textContent='Console disconnected.'}
   }
 }
 function queueReconnect(){
-  if(flasherBusy||!consoleWanted||reconnectTimer||consoleConnecting||consolePort)return;
-  const epoch=consoleEpoch;
+  if(!consoleWanted||reconnectTimer||consoleConnecting||consolePort)return;
   reconnectTimer=setTimeout(async()=>{
     reconnectTimer=null;
-    if(flasherBusy||!consoleWanted||epoch!==consoleEpoch)return;
+    if(!consoleWanted)return;
     try{
       const port=await findAuthorizedPort();
-      if(flasherBusy||!consoleWanted||epoch!==consoleEpoch)return;
-      if(port){await startConsole(port,epoch);return}
+      if(port){await startConsole(port);return}
       consoleStatus.textContent='RECONNECTING — waiting for GHOST USB…';
     }catch(e){consoleStatus.textContent='Reconnect needs permission — click OPEN CONSOLE';consoleLine(e.message)}
     queueReconnect();
   },1000);
 }
 openConsole.onclick=async()=>{
-  if(flasherBusy||consoleSelecting||consoleConnecting||consolePort)return;
   if(!('serial'in navigator)){consoleLine('Web Serial unavailable. Use Chrome or Edge.');return}
-  stopReconnect();const epoch=++consoleEpoch;consoleWanted=true;consoleClosing=false;consoleSelecting=true;consoleButtons();
+  stopReconnect();consoleWanted=true;consoleClosing=false;consoleButtons();
   try{
     // Explicit click supplies the gesture browsers need if permission was revoked.
     const port=await navigator.serial.requestPort();
-    consoleSelecting=false;
-    if(epoch!==consoleEpoch||!consoleWanted||flasherBusy){consoleButtons();return}
-    preferredPort=port;lastPortInfo=consoleInfo(port);
-    await startConsole(port,epoch);
+    lastPortInfo=consoleInfo(port);
+    await startConsole(port);
   }catch(e){
-    if(epoch===consoleEpoch){consoleWanted=false;consoleStatus.textContent='Connection requires user action';consoleLine(e.message)}
-  }finally{consoleSelecting=false;consoleButtons()}
+    consoleWanted=false;consoleStatus.textContent='Connection requires user action';
+    consoleLine(e.message);consoleButtons();
+  }
 };
-async function stopConsoleSession(){
-  consoleClosing=true;consoleWanted=false;++consoleEpoch;stopReconnect();clearBootCheck();
-  const task=consoleSession;
+closeConsole.onclick=async()=>{
+  consoleClosing=true;consoleWanted=false;stopReconnect();
   if(reader){try{await reader.cancel()}catch{}}
-  // runConsole owns closing the port; await its finally block instead of
-  // closing a second time or racing the serial driver with a new open.
-  if(task)await task;
-  consoleStatus.textContent='Console disconnected.';consoleButtons();
-}
-closeConsole.onclick=async()=>{await stopConsoleSession();consoleLine('CLOSED BY USER')};
+  if(consolePort){try{await consolePort.close()}catch{}}
+  consoleButtons();consoleLine('CLOSED BY USER');
+};
 if('serial'in navigator){
   navigator.serial.addEventListener('connect',()=>{if(consoleWanted){stopReconnect();queueReconnect()}});
   navigator.serial.addEventListener('disconnect',()=>{if(consoleWanted){consoleStatus.textContent='RECONNECTING — USB reset detected';queueReconnect()}});
